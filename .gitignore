@@ -1,0 +1,4 @@
+build/
+speech/.venv/
+__pycache__/
+*.pyc

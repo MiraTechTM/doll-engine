@@ -1,0 +1,7 @@
+# Speech for Doll Engine. Python 3.10 or newer. CPU is enough.
+# Chatterbox is Resemble AI's TTS, MIT, installed from PyPI. It is not vendored.
+# The first speak downloads the model weights from Hugging Face into the user cache.
+
+chatterbox-tts==0.1.7
+chatterbox-flash==0.1.0
+yt-dlp==2026.10.26
