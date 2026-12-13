@@ -18,6 +18,8 @@
 #define DOLL_PARAMS 256
 #define DOLL_PART 24
 #define DOLL_ANIM 32
+#define DOLL_ATTACH 32
+#define DOLL_HOLD 8
 #define DOLL_REGION_METERS 256
 
 typedef struct Voice {
@@ -43,6 +45,20 @@ typedef struct Doll {
     char stance[16];
     char anim[DOLL_ANIM];
     int anim_pri;
+    /* Attachment. Empty point means the row is in stage space.
+       Once set, x/y/z and rx/ry/rz are the extra local offset from that
+       point. attach_bone and ax/ay/az are the Bento joint and the point's
+       rest offset (height 1). holds is "", "left", "right", or "both".
+       Hand targets live on the wearer. */
+    char attach[DOLL_ATTACH];
+    int attach_bone;
+    float ax, ay, az;
+    char holds[DOLL_HOLD];
+    int hand_left;
+    int hand_right;
+    float hlx, hly, hlz;
+    float hrx, hry, hrz;
+    float lean, sway, bob;
     int param_id[DOLL_PARAMS];
     float param_v[DOLL_PARAMS];
     int param_n;

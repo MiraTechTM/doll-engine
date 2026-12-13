@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Four original room tones. Rain, a hearth, night insects, and a cafe."""
+"""Room tones. Rain, a hearth, night insects, a cafe, a harp, and a fire."""
 
 import wave
 
@@ -107,11 +107,44 @@ def cafe() -> np.ndarray:
     return _seamless(murmur * 0.55 + clink)
 
 
+def heaven() -> np.ndarray:
+    n = int(RATE * SECONDS)
+    t = np.arange(n, dtype=np.float32) / RATE
+    notes = (523.25, 659.25, 783.99, 1046.50, 783.99, 659.25, 523.25, 392.00)
+    audio = np.zeros(n, dtype=np.float32)
+    step = int(RATE * 0.5)
+    for i, start in enumerate(range(0, n, step)):
+        freq = notes[i % len(notes)]
+        length = min(int(RATE * 0.7), n - start)
+        local = np.arange(length, dtype=np.float32) / RATE
+        env = np.exp(-local * 3.6).astype(np.float32)
+        tone = np.sin(2 * np.pi * freq * local) * 0.55 + np.sin(2 * np.pi * freq * 2.0 * local) * 0.16
+        audio[start : start + length] += tone.astype(np.float32) * env
+    bed = (np.sin(2 * np.pi * 196.0 * t) * 0.04).astype(np.float32)
+    return _seamless(audio + bed, 0.4)
+
+
+def hell() -> np.ndarray:
+    rng = np.random.default_rng(66)
+    n = int(RATE * SECONDS)
+    t = np.arange(n, dtype=np.float32) / RATE
+    rumble = (np.sin(2 * np.pi * 42 * t) * 0.22 + np.sin(2 * np.pi * 71 * t) * 0.10).astype(np.float32)
+    crackle = np.zeros(n, dtype=np.float32)
+    for at in rng.integers(0, n - 400, 70):
+        length = int(rng.integers(16, 110))
+        env = np.linspace(1.0, 0.0, length, dtype=np.float32)
+        crackle[at : at + length] += env * rng.normal(0, 1, length).astype(np.float32)
+    air = _lowpass(rng.normal(0, 1, n).astype(np.float32), 0.03) * 0.28
+    return _seamless(rumble + crackle * 0.7 + air)
+
+
 def build() -> None:
     _write("rain", rain())
     _write("hearth", hearth())
     _write("night", night())
     _write("cafe", cafe())
+    _write("heaven", heaven())
+    _write("hell", hell())
 
 
 if __name__ == "__main__":

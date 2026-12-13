@@ -18,9 +18,9 @@ READY
 
 `PACE` is how many seconds of speech the model writes per second of compute, against Chatterbox Turbo. Turbo and Zonos3-Mini are 1. Flash is 2. Nano is 3.
 
-A cue file is paragraphs that start with `@name` and a chapter index. `@` is the speaker. A line `&sound index` is silence for that audience cue. The studio plays the wav on that window. A plain script is one voice.
+A cue file is paragraphs that start with `@name` and a chapter index. `@` is the speaker. A markdown page is the same chapters: `[@Name]` then the words, and `[&sound seconds]` is silence. A line `&sound index` is silence for that audience cue. The studio plays the wav on that window. A plain script is one voice.
 
-A stored line is spoken again only when its text or the reference clip changes. The stored clip is the bare speech. Assembly closes the holes, so a pause the model left in the file does not play.
+A stored line is spoken again only when its text or the reference clip changes. The stored clip is the bare speech. Assembly closes the holes, so a pause the model left in the file does not play. Each chapter is stored as its own wav when that chapter is spoken. The take is those files joined. A stored chapter is not spoken again and is not written again. Editing one chapter changes that chapter's key. The other chapter files stay and are joined into the take. `BLOCK`'s last field is the chapter wav path. The client builds that chapter's picture segment from it. A long page continues from the last finished chapter.
 
 ## Install
 

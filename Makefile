@@ -9,7 +9,7 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -Wno-unused-parameter -O2
 CPPFLAGS += -Iinclude -Isrc/core
 LDFLAGS += -pthread -lm
 
-SRC := src/core/engine.c src/core/doll.c src/core/sound.c src/core/text.c src/core/world.c src/core/pack.c
+SRC := src/core/engine.c src/core/doll.c src/core/sound.c src/core/text.c src/core/world.c src/core/pack.c src/core/skeleton.c
 OBJ := $(patsubst src/core/%.c,build/%.o,$(SRC))
 
 .PHONY: all test clean

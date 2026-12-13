@@ -52,6 +52,8 @@ IDS = (
     "stewart",
     "putin",
     "zelensky",
+    "fella",
+    "russian",
     "oliver",
     "rfk",
     "maren",
@@ -496,6 +498,31 @@ def materialize(doll: str, store: Path) -> tuple[Path, str, Path | None]:
         pull_youtube("https://www.youtube.com/watch?v=7gjwlCe5T6M", webm, "*0:40-0:58")
         to_wav(webm, raw, None, None, CLEAN)
         return raw, "zelensky-congress-2022-12-22", webm
+    if doll == "fella":
+        chosen = override("DOLL_FELLA_VOICE") or first_file(
+            [
+                assets_root() / "voices" / "fella.wav",
+                CLIENT / "assets" / "voices" / "fella.wav",
+            ]
+        )
+        if chosen is None:
+            raise RuntimeError("fella voice is missing")
+        # Local voice note, 13 December 2026. One man. Not a public clip.
+        to_wav(chosen, raw, None, None, "highpass=f=80")
+        return raw, "fella-voice-note-2026-12-13", chosen
+    if doll == "russian":
+        chosen = override("DOLL_RUSSIAN_VOICE") or first_file(
+            [
+                assets_root() / "voices" / "russian.wav",
+                CLIENT / "assets" / "voices" / "russian.wav",
+            ]
+        )
+        if chosen is None:
+            raise RuntimeError("russian voice is missing")
+        # Stop a Douchebag, "Bad Temper". The driver's turn in the sidewalk scrap.
+        # https://www.youtube.com/watch?v=Q9u0xZQLXdI from 1:05 to 1:21.
+        to_wav(chosen, raw, None, None, "highpass=f=80")
+        return raw, "russian-bad-temper-2022-06-driver", chosen
     if doll == "oliver":
         chosen = override("DOLL_OLIVER_VOICE")
         if chosen is not None:

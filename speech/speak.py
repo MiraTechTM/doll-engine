@@ -14,7 +14,7 @@ Stdout is a small protocol the studio reads:
   PREP done
   PACE <factor> <chars>
   SPEAK <index> <total> <label> <chars> <speaker> <text>
-  BLOCK <index> <start> <end> <speaker>
+  BLOCK <index> <start> <end> <speaker> <chapter-wav>
   WAV <path>
   ERROR <text>
 
@@ -25,15 +25,24 @@ words still to speak. PREP lines run first, one cleanup at a time, and PREP
 done is printed before PACE. The Audio bar stays put until that bar is full.
 
 A cue file is paragraphs that start with @name and a chapter index. Each
-paragraph is one voice. A line `&sound index` with no words is silence for
-that audience cue. `&sound index seconds` is that many seconds, not the
-whole file. The studio plays the wav on that window and fades the last
-second. A plain script stays one voice, Mira's.
+paragraph is one voice. A markdown page is the same chapters: `[@Name]` then
+the words, and `[&sound seconds]` is silence. A line `&sound index` with no
+words is silence for that audience cue. `&sound index seconds` is that many
+seconds, not the whole file. The studio plays the wav on that window and
+fades the last second. A plain script stays one voice, Mira's.
 
 A stored line is spoken again only when its text or the reference clip changes.
 The label is "cache" for a stored line and "body" for a new one. A stored clip
 is the bare speech. Assembly closes the holes, so a pause the model left in
 the file does not play.
+
+Each chapter is written to its own wav as soon as that chapter is spoken.
+The take is those files joined. A stored chapter is not spoken again, and it
+is not written again. Editing one chapter changes that chapter's key. The
+other chapter files stay on disk and are joined into the new take. A long
+page is one chapter at a time, so the show is not one block of audio that
+exists only when the last line finishes. BLOCK's last field is that chapter
+wav, so the client can keep the matching picture segment.
 """
 
 import argparse
@@ -238,6 +247,64 @@ def parse_cues(text: str, engine: str = "plain", notes: list[str] | None = None)
         if speaker is not None:
             buf.append(line)
     flush()
+    if not saw:
+        return None
+    return blocks
+
+
+def parse_page(text: str, engine: str = "plain", notes: list[str] | None = None):
+    """Markdown chapters. `[@Name]` speaks. `[&sound 2.5]` is silence.
+
+    None when the file is not a page, so a plain script stays one voice.
+    """
+    who_re = re.compile(r"^\[@([A-Za-z][A-Za-z0-9_-]*)\]\s*")
+    sound_re = re.compile(
+        r"^\[&([A-Za-z][A-Za-z0-9_-]*)(?:\s+([0-9]+(?:\.[0-9]+)?))?\]\s*$"
+    )
+    blocks = []
+    index = 0
+    saw = False
+    for raw in re.split(r"\n\s*\n", text):
+        body = raw.strip()
+        if not body or body.startswith("#"):
+            continue
+        sound = sound_re.match(body)
+        if sound:
+            name = sound_name(sound.group(1))
+            if name is None:
+                continue
+            saw = True
+            held = sound.group(2)
+            gap = SOUNDS[name] if held is None else max(0.05, float(held))
+            blocks.append(
+                {
+                    "speaker": "",
+                    "index": index,
+                    "beats": [],
+                    "gap": gap,
+                    "sound": name,
+                }
+            )
+            index += 1
+            continue
+        who = who_re.match(body)
+        if not who:
+            continue
+        saw = True
+        speaker = who.group(1).lower()
+        said = body[who.end() :].strip()
+        beats = sentences_of(said, speaker, engine, notes)
+        if not beats:
+            continue
+        blocks.append(
+            {
+                "speaker": speaker,
+                "index": index,
+                "beats": beats,
+                "gap": 0,
+            }
+        )
+        index += 1
     if not saw:
         return None
     return blocks
@@ -793,6 +860,146 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(pcm.reshape(-1)), rate
 
 
+def speech_token_cap(text: str) -> int:
+    """Stop a line that never emits the end token.
+
+    Turbo's default budget is 1000 speech tokens, about forty seconds, and
+    each step concatenates the tokens so far. A short line that misses the
+    stop walks that whole budget and the step time climbs. The show is
+    chapters, so one sentence does not get the whole budget.
+    """
+    return max(96, min(1000, len(text) * 4))
+
+
+def bound_turbo(model, text: str, **kwargs):
+    """generate() with the line's token cap. Other engines pass through."""
+    cap = speech_token_cap(text)
+    t3 = getattr(model, "t3", None)
+    original = getattr(t3, "inference_turbo", None) if t3 is not None else None
+    if original is None:
+        return model.generate(text, **kwargs)
+
+    def limited(*args, **kw):
+        if len(args) >= 7:
+            args = list(args)
+            args[6] = min(int(args[6]), cap)
+        else:
+            kw["max_gen_len"] = min(int(kw.get("max_gen_len", cap)), cap)
+        return original(*args, **kw)
+
+    t3.inference_turbo = limited
+    try:
+        return model.generate(text, **kwargs)
+    finally:
+        t3.inference_turbo = original
+
+
+def release_speech() -> None:
+    """Drop line tensors before the next chapter. The model stays loaded."""
+    gc.collect()
+
+
+def wav_span(path: Path) -> tuple[int, int]:
+    with wave.open(str(path), "rb") as handle:
+        return handle.getframerate(), handle.getnframes()
+
+
+def chapter_dir() -> Path:
+    path = cache_dir() / "chapters"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def chapter_key(engine: str, speaker: str, gap: float, sound: str, beat_keys: list[str]) -> str:
+    stamp = "\n".join(
+        ["chapter-1", engine, speaker, f"{gap:.3f}", sound, *beat_keys]
+    )
+    return hashlib.sha256(stamp.encode("utf-8")).hexdigest()
+
+
+def chapter_file_ok(path: Path) -> tuple[bool, int, int]:
+    if not path.is_file():
+        return False, 0, 0
+    try:
+        if path.stat().st_size <= 44:
+            return False, 0, 0
+        rate, frames = wav_span(path)
+    except (OSError, wave.Error):
+        return False, 0, 0
+    if rate <= 0 or frames <= 0:
+        return False, 0, 0
+    return True, rate, frames
+
+
+class TakeWav:
+    """A wav written one chapter at a time. The show is not held in memory."""
+
+    def __init__(self, path: Path, rate: int) -> None:
+        self.path = path
+        self.rate = rate
+        self.frames = 0
+        self.closed = False
+        self.tmp = path.with_suffix(path.suffix + ".part")
+        self.tmp.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = self.tmp.open("wb")
+        self.fh.write(b"\0" * 44)
+
+    def append(self, audio: np.ndarray) -> None:
+        pcm = np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
+        self.fh.write((pcm * 32767.0).astype(np.int16).tobytes())
+        self.frames += int(pcm.size)
+
+    def abort(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.fh.close()
+        self.tmp.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        import struct
+
+        data_bytes = self.frames * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            self.rate,
+            self.rate * 2,
+            2,
+            16,
+            b"data",
+            data_bytes,
+        )
+        self.fh.seek(0)
+        self.fh.write(header)
+        self.fh.close()
+        self.closed = True
+        os.replace(self.tmp, self.path)
+
+
+def merge_chapters(paths: list[Path], dest: Path, rate: int) -> None:
+    sink = TakeWav(dest, rate)
+    try:
+        for path in paths:
+            audio, file_rate = read_wav(path)
+            if file_rate != rate:
+                audio = fit_rate(audio, file_rate, rate)
+            sink.append(audio)
+            del audio
+        sink.close()
+    except Exception:
+        sink.abort()
+        raise
+
+
 def fit_rate(audio: np.ndarray, src: int, dst: int) -> np.ndarray:
     audio = np.asarray(audio, dtype=np.float32).reshape(-1)
     if src == dst or audio.size == 0 or src <= 0 or dst <= 0:
@@ -818,6 +1025,8 @@ def speak_script(args: argparse.Namespace) -> int:
     text = args.text_file.read_text(encoding="utf-8")
     prep_notes: list[str] = []
     blocks = parse_cues(text, args.engine, prep_notes)
+    if blocks is None:
+        blocks = parse_page(text, args.engine, prep_notes)
     if blocks is None:
         beats = beats_from(text, args.engine, prep_notes)
         blocks = [{"speaker": "mira", "index": -1, "beats": beats, "gap": 0}] if beats else []
@@ -884,11 +1093,55 @@ def speak_script(args: argparse.Namespace) -> int:
             }
         )
     speech_items = plan
+    chapters: list[dict] = []
+    for block in blocks:
+        items = [item for item in plan if item["block"] is block]
+        beat_ids = [item["path"].stem for item in items]
+        gap = float(block.get("gap") or 0)
+        key = chapter_key(
+            args.engine,
+            block.get("speaker") or "",
+            gap,
+            str(block.get("sound") or ""),
+            beat_ids,
+        )
+        chapters.append(
+            {
+                "block": block,
+                "items": items,
+                "path": chapter_dir() / f"{key}.wav",
+                "gap": gap,
+                "again": block["index"] in fresh,
+            }
+        )
+
+    stored_rate = 0
+    for chapter in chapters:
+        if chapter["again"]:
+            continue
+        ok, file_rate, _frames = chapter_file_ok(chapter["path"])
+        if ok:
+            stored_rate = file_rate
+            break
+
+    def needs_chapter(chapter: dict) -> bool:
+        if chapter["again"]:
+            return True
+        ok, file_rate, _frames = chapter_file_ok(chapter["path"])
+        if not ok:
+            return True
+        return bool(stored_rate) and file_rate != stored_rate
 
     def needs_render(item: dict) -> bool:
         return item["block"]["index"] in fresh or not item["path"].is_file()
 
-    speech_missing = [item for item in speech_items if needs_render(item)]
+    speech_missing = [
+        item
+        for chapter in chapters
+        if needs_chapter(chapter)
+        for item in chapter["items"]
+        if needs_render(item)
+    ]
     pace = pace_of(args.engine) if speech_items else 1
     # The preprocessor bar finishes before PACE, so Audio does not move during cleanup.
     show_prep(prep_notes)
@@ -943,6 +1196,8 @@ def speak_script(args: argparse.Namespace) -> int:
             "stewart": "Stewart",
             "putin": "Putin",
             "zelensky": "Zelensky",
+            "fella": "Fella",
+            "russian": "Russian",
             "oliver": "Oliver",
             "rfk": "RFK Jr",
         }
@@ -957,16 +1212,19 @@ def speak_script(args: argparse.Namespace) -> int:
             model = HELD.model
         prepared = key
 
-    if not speech_items:
-        rate = 24000
-    elif engine == "zonos" and speech_missing:
+    if speech_missing and engine == "zonos":
         HELD.activate("zonos")
         rate = 44100
     elif speech_missing:
         ensure(speech_missing[0]["voice"])
-    else:
+    elif stored_rate:
+        rate = stored_rate
+        note("Using stored chapters.")
+    elif speech_items and speech_items[0]["path"].is_file():
         note("Using stored speech.")
         _, rate = read_wav(speech_items[0]["path"])
+    else:
+        rate = 24000
 
     def speak_beat(item: dict, index: int, total: int) -> np.ndarray:
         cached = item["path"]
@@ -1002,50 +1260,74 @@ def speak_script(args: argparse.Namespace) -> int:
                 cfg_scale=0.0,
             )
         else:
-            spoken = model.generate(
-                item["beat"], temperature=temp, top_p=top_p, top_k=top_k, repetition_penalty=rep
+            spoken = bound_turbo(
+                model,
+                item["beat"],
+                temperature=temp,
+                top_p=top_p,
+                top_k=top_k,
+                repetition_penalty=rep,
             )
         audio = match_level(at_pace(as_audio(spoken), delivery_rate(speaker)))
+        del spoken
         write_wav(cached, audio, rate)
         return audio
 
-    pieces: list[np.ndarray] = []
     total = len(plan)
-    cursor_samples = 0
     spoken_index = 0
-    block_at = 0
-    while block_at < len(blocks):
-        block = blocks[block_at]
-        if float(block.get("gap") or 0) > 0:
-            # Raw zeros. place_line would close this gap, and the cue would vanish.
-            count = max(1, int(round(float(block["gap"]) * rate)))
-            start = cursor_samples / rate
-            pieces.append(np.zeros(count, dtype=np.float32))
-            cursor_samples += count
-            # "-" keeps the last field. An empty speaker is a trailing tab, and a trim drops the line.
-            who = block.get("speaker") or "-"
-            print(
-                f"BLOCK\t{block['index']}\t{start:.3f}\t{cursor_samples / rate:.3f}\t{who}",
-                flush=True,
-            )
-            block_at += 1
-            continue
-        start = cursor_samples / rate
-        block_items = [item for item in plan if item["block"] is block]
-        for item in block_items:
-            spoken_index += 1
-            audio = speak_beat(item, spoken_index, total)
-            # The model file can hold a long quiet tail. Close it here, not in the cache.
-            cursor_samples = place_line(pieces, cursor_samples, audio, rate)
-        if timed:
-            print(
-                f"BLOCK\t{block['index']}\t{start:.3f}\t{cursor_samples / rate:.3f}\t{block['speaker']}",
-                flush=True,
-            )
-        block_at += 1
+    cursor_frames = 0
+    order: list[Path] = []
+    for chapter in chapters:
+        block = chapter["block"]
+        path = chapter["path"]
+        ok, file_rate, frames = chapter_file_ok(path)
+        stale = chapter["again"] or not ok or file_rate != rate
+        if stale:
+            if chapter["gap"] > 0 and not chapter["items"]:
+                # Raw zeros. place_line would close this gap, and the cue would vanish.
+                count = max(1, int(round(chapter["gap"] * rate)))
+                write_wav(path, np.zeros(count, dtype=np.float32), rate)
+            else:
+                pieces: list[np.ndarray] = []
+                built = 0
+                for item in chapter["items"]:
+                    spoken_index += 1
+                    audio = speak_beat(item, spoken_index, total)
+                    # The model file can hold a long quiet tail. Close it here, not in the cache.
+                    built = place_line(pieces, built, audio, rate)
+                    del audio
+                chapter_audio = (
+                    np.concatenate(pieces) if pieces else np.zeros(max(1, rate // 25), dtype=np.float32)
+                )
+                write_wav(path, chapter_audio, rate)
+                del pieces, chapter_audio
+                release_speech()
+            ok, file_rate, frames = chapter_file_ok(path)
+            if not ok or file_rate != rate:
+                raise RuntimeError(f"chapter audio was not stored: {path}")
+        else:
+            for item in chapter["items"]:
+                spoken_index += 1
+                print(
+                    f"SPEAK\t{spoken_index}\t{total}\tcache\t{len(item['beat'])}\t{block.get('speaker') or ''}\t{item['beat']}",
+                    flush=True,
+                )
+        order.append(path)
+        start = cursor_frames / rate
+        cursor_frames += frames
+        # "-" keeps the last field from being trimmed when the path is absent.
+        # The path is the chapter wav. The client keys that chapter's picture
+        # segment on this file, so an edit of another chapter leaves it alone.
+        who = block.get("speaker") or "-"
+        print(
+            f"BLOCK\t{block['index']}\t{start:.3f}\t{cursor_frames / rate:.3f}\t{who}\t{path.resolve()}",
+            flush=True,
+        )
 
-    out = np.concatenate(pieces) if pieces else np.zeros(rate, dtype=np.float32)
-    write_wav(args.wav, out, rate)
+    if order:
+        merge_chapters(order, args.wav, rate)
+    else:
+        write_wav(args.wav, np.zeros(rate, dtype=np.float32), rate)
     print(f"WAV\t{args.wav}", flush=True)
     return 0
 
@@ -1126,8 +1408,183 @@ def serve() -> None:
     HELD.unload()
 
 
+def check_chapters() -> None:
+    """A chapter wav is the unit. The take is those files joined, and a second pass reuses them."""
+    assert speech_token_cap("Hi.") == 96
+    assert speech_token_cap("x" * 100) == 400
+    assert speech_token_cap("x" * 500) == 1000
+    same = chapter_key("turbo", "mira", 0.0, "", ["aaa"])
+    assert same == chapter_key("turbo", "mira", 0.0, "", ["aaa"])
+    assert same != chapter_key("turbo", "mira", 0.0, "", ["bbb"])
+    page = "[@Mira] Hello.\n\n[&applause 1.25]\n\n[@Witch] There.\n"
+    blocks = parse_page(page, "turbo", [])
+    assert blocks is not None and len(blocks) == 3, blocks
+    assert blocks[0]["speaker"] == "mira" and blocks[0]["index"] == 0 and blocks[0]["beats"]
+    assert blocks[1]["gap"] == 1.25 and blocks[1]["beats"] == [] and blocks[1]["sound"] == "applause"
+    assert blocks[2]["speaker"] == "witch" and blocks[2]["index"] == 2
+    assert parse_page("Hello there.", "turbo", []) is None
+    assert parse_cues("@mira 0\nHello.\n", "turbo", []) is not None
+    root = Path(os.environ.get("TMPDIR") or "/tmp") / "doll-chapter-check"
+    root.mkdir(parents=True, exist_ok=True)
+    rate = 8000
+    one = root / "a.wav"
+    two = root / "b.wav"
+    dest = root / "out.wav"
+    write_wav(one, np.full(rate, 0.2, dtype=np.float32), rate)
+    write_wav(two, np.zeros(rate // 2, dtype=np.float32), rate)
+    merge_chapters([one, two], dest, rate)
+    audio, got = read_wav(dest)
+    assert got == rate and audio.size == rate + rate // 2, (got, audio.size)
+    assert abs(float(audio[0]) - 0.2) < 0.02
+    assert abs(float(audio[-1])) < 0.02
+    merge_chapters([one, two], dest, rate)
+    again, _got = read_wav(dest)
+    assert again.size == audio.size
+    # A show longer than one buffer still joins from the chapter files.
+    long = root / "long.wav"
+    parts = []
+    for index in range(8):
+        part = root / f"p{index}.wav"
+        write_wav(part, np.full(rate * 30, 0.05, dtype=np.float32), rate)
+        parts.append(part)
+    merge_chapters(parts, long, rate)
+    _audio, got = read_wav(long)
+    assert got == rate and _audio.size == rate * 30 * 8
+
+    # A stored chapter is joined, not spoken again. A missing gap is written beside it.
+    import tempfile
+
+    cache_root = Path(tempfile.mkdtemp(prefix="doll-resume-"))
+    old_cache = os.environ.get("DOLL_CACHE")
+    os.environ["DOLL_CACHE"] = str(cache_root)
+    try:
+        voice = cache_root / "mira.wav"
+        write_wav(voice, np.full(2400, 0.1, dtype=np.float32), 24000)
+        page = cache_root / "page.md"
+        page.write_text("[@Mira] Hello there.\n\n[&applause 0.4]\n", encoding="utf-8")
+        parsed = parse_page(page.read_text(encoding="utf-8"), "turbo", [])
+        assert parsed is not None
+        beat = parsed[0]["beats"][0]
+        beat_key = cache_key(voice, beat, "mira", "turbo")
+        stored = chapter_dir() / f"{chapter_key('turbo', 'mira', 0.0, '', [beat_key])}.wav"
+        write_wav(stored, np.full(24000, 0.25, dtype=np.float32), 24000)
+        out = cache_root / "take.wav"
+        code = speak_script(
+            argparse.Namespace(
+                engine="turbo",
+                text_file=page,
+                wav=out,
+                voice=voice,
+                witch=None,
+                trump=None,
+                tiefling=None,
+                reaper=None,
+                mandy=None,
+                kimmel=None,
+                miller=None,
+                billy=None,
+                elon=None,
+                desi=None,
+                fresh="",
+            )
+        )
+        assert code == 0, code
+        took, took_rate = read_wav(out)
+        gap_n = max(1, int(round(0.4 * 24000)))
+        assert took_rate == 24000 and took.size == 24000 + gap_n, (took_rate, took.size, gap_n)
+        assert abs(float(took[100]) - 0.25) < 0.02
+        assert abs(float(took[-1])) < 0.02
+        # The line was never generated. Only the chapter file was there.
+        assert not (cache_dir() / f"{beat_key}.wav").is_file()
+
+        # Two stored chapters. Editing the second text joins the first file as it
+        # stands. The model is not loaded, and the first file is not rewritten.
+        page_ab = cache_root / "ab.md"
+        page_ab.write_text("[@Mira] Hello there.\n\n[@Mira] Second line.\n", encoding="utf-8")
+        parsed_ab = parse_page(page_ab.read_text(encoding="utf-8"), "turbo", [])
+        assert parsed_ab is not None and len(parsed_ab) == 2
+        paths = []
+        for block in parsed_ab:
+            beat_ids = [cache_key(voice, beat, "mira", "turbo") for beat in block["beats"]]
+            stored_chapter = chapter_dir() / f"{chapter_key('turbo', 'mira', 0.0, '', beat_ids)}.wav"
+            level = 0.2 if block["index"] == 0 else 0.4
+            write_wav(stored_chapter, np.full(24000, level, dtype=np.float32), 24000)
+            paths.append(stored_chapter)
+        stamps = [path.stat().st_mtime_ns for path in paths]
+        out_ab = cache_root / "ab.wav"
+        code = speak_script(
+            argparse.Namespace(
+                engine="turbo",
+                text_file=page_ab,
+                wav=out_ab,
+                voice=voice,
+                witch=None,
+                trump=None,
+                tiefling=None,
+                reaper=None,
+                mandy=None,
+                kimmel=None,
+                miller=None,
+                billy=None,
+                elon=None,
+                desi=None,
+                fresh="",
+            )
+        )
+        assert code == 0, code
+        assert [path.stat().st_mtime_ns for path in paths] == stamps
+        took, _rate = read_wav(out_ab)
+        assert took.size == 48000, took.size
+        assert abs(float(took[100]) - 0.2) < 0.02
+        assert abs(float(took[24000 + 100]) - 0.4) < 0.02
+        page_edit = cache_root / "edit.md"
+        page_edit.write_text("[@Mira] Hello there.\n\n[@Mira] Changed line.\n", encoding="utf-8")
+        parsed_edit = parse_page(page_edit.read_text(encoding="utf-8"), "turbo", [])
+        assert parsed_edit is not None and len(parsed_edit) == 2
+        first_ids = [cache_key(voice, beat, "mira", "turbo") for beat in parsed_edit[0]["beats"]]
+        assert chapter_dir() / f"{chapter_key('turbo', 'mira', 0.0, '', first_ids)}.wav" == paths[0]
+        second_ids = [cache_key(voice, beat, "mira", "turbo") for beat in parsed_edit[1]["beats"]]
+        edited = chapter_dir() / f"{chapter_key('turbo', 'mira', 0.0, '', second_ids)}.wav"
+        assert edited != paths[1]
+        write_wav(edited, np.full(12000, 0.7, dtype=np.float32), 24000)
+        out_edit = cache_root / "edit.wav"
+        code = speak_script(
+            argparse.Namespace(
+                engine="turbo",
+                text_file=page_edit,
+                wav=out_edit,
+                voice=voice,
+                witch=None,
+                trump=None,
+                tiefling=None,
+                reaper=None,
+                mandy=None,
+                kimmel=None,
+                miller=None,
+                billy=None,
+                elon=None,
+                desi=None,
+                fresh="",
+            )
+        )
+        assert code == 0, code
+        assert paths[0].stat().st_mtime_ns == stamps[0]
+        assert paths[1].stat().st_mtime_ns == stamps[1]
+        took, _rate = read_wav(out_edit)
+        assert took.size == 24000 + 12000, took.size
+        assert abs(float(took[100]) - 0.2) < 0.02
+        assert abs(float(took[-1]) - 0.7) < 0.02
+    finally:
+        if old_cache is None:
+            os.environ.pop("DOLL_CACHE", None)
+        else:
+            os.environ["DOLL_CACHE"] = old_cache
+    print("chapters ok")
+
+
 def check_hold() -> None:
     """The model loads once. A different model drops it and the prepared voices."""
+    check_chapters()
     loads = {"n": 0}
 
     class Bag:

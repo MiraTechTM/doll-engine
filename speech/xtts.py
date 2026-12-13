@@ -308,6 +308,8 @@ def main() -> None:
                 "stewart": "Stewart",
                 "putin": "Putin",
                 "zelensky": "Zelensky",
+                "fella": "Fella",
+                "russian": "Russian",
                 "oliver": "Oliver",
                 "rfk": "RFK Jr",
             }

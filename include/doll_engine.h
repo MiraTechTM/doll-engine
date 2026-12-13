@@ -77,6 +77,69 @@ int doll_engine_doll_stance(DollEngine* engine, const char* name, char* dst, int
 int doll_engine_anim_set(DollEngine* engine, const char* name, const char* clip, int priority);
 int doll_engine_anim_get(DollEngine* engine, const char* name, char* clip, int clip_len, int* priority);
 
+/* Second Life / OpenSim Bento skeleton. DOLL_JOINTS is 133 deform joints
+   plus 26 fitted-mesh collision volumes. Height 1 is the public rest pose,
+   meters, Z up, +X faces the camera, +Y is the body's left.
+   Indices 0..62 are the skin order (mPelvis is 0). The skin
+   uniform holds DOLL_SKIN_JOINTS matrices. A worn piece does not need a
+   slot in that uniform: it parents to one attachment point. */
+#define DOLL_DEFORM_JOINTS 133
+#define DOLL_VOLUME_JOINTS 26
+#define DOLL_JOINTS (DOLL_DEFORM_JOINTS + DOLL_VOLUME_JOINTS)
+#define DOLL_SKIN_JOINTS 64
+#define DOLL_ATTACH_POINTS 49
+
+int doll_engine_joint_count(void);
+/* Index, or -1. */
+int doll_engine_joint_find(const char* name);
+/* Name, parent (-1 at the root), and local translation at height 1.
+   Null outs are skipped. 0 on success. */
+int doll_engine_joint_at(int index, char* name, int name_len, int* parent, float pos[3]);
+/* Rest rotation in degrees (the viewer rot attribute) and rest scale.
+   volume is 1 for a fitted-mesh collision volume. Null outs are skipped. */
+int doll_engine_joint_rest(int index, float rot[3], float scale[3], int* volume);
+/* Bind-pose origin. Deform rest rotations are identity, so this walks
+   local translations. out is x, y, z. 0 on success. */
+int doll_engine_joint_bind(int index, float height, float out[3]);
+
+int doll_engine_attach_count(void);
+int doll_engine_attach_find(const char* name);
+/* Bone index and the point's rest offset in that bone's frame, height 1. */
+int doll_engine_attach_at(int index, char* name, int name_len, int* bone, float offset[3]);
+/* 0 none, 1 left, 2 right, 3 both, -1 unknown point. */
+int doll_engine_attach_claim(const char* name);
+
+/* Attachment point on a worn piece (a doll named wearer.prop).
+   The name is a public viewer point: Skull, Left Eyeball, Right Hand,
+   Left Ring Finger, Tail Base, Groin, and the rest of the table in
+   src/core/skeleton.c. Both Hands is the chest carry. Back is the Spine
+   strap. Left Hand, Right Hand, and Both Hands also claim those hands.
+   0 on success. -2 when the hand is already claimed. -1 otherwise.
+   After a successful attach, the row stores the bone and the point's
+   rest offset. pos and rot on that row stay the extra local offset from
+   the point. They are not converted into stage space here. */
+int doll_engine_doll_attach(DollEngine* engine, const char* name, const char* point);
+/* hands is "left", "right", "both", or "none". Same return codes as attach. */
+int doll_engine_doll_hold(DollEngine* engine, const char* name, const char* hands);
+int doll_engine_doll_attach_get(DollEngine* engine, const char* name, char* point, int point_len, char* holds,
+                                int holds_len);
+/* Bone and rest offset stored by the last successful attach. -1 when the
+   row has no point. offset is height 1, in the bone frame. */
+int doll_engine_doll_attach_joint(DollEngine* engine, const char* name, int* bone, float offset[3]);
+
+/* Plant one hand on the wearer. side is "left" or "right".
+   A worn piece may plant a hand only when it claims that side.
+   The wearer itself may plant either hand. The target is stored on the wearer.
+   x, y, z are in the body frame the rig will solve toward. */
+int doll_engine_hand_set(DollEngine* engine, const char* name, const char* side, float x, float y, float z);
+int doll_engine_hand_get(DollEngine* engine, const char* name, const char* side, float out[3]);
+
+/* Extra pose the rig blends on the body. lean and sway are radians
+   (forward, and toward the body's left). bob is a height in stage units.
+   This is not stage rotation and place does not touch it. */
+int doll_engine_doll_set_pose(DollEngine* engine, const char* name, float lean, float sway, float bob);
+int doll_engine_doll_pose(DollEngine* engine, const char* name, float out[3]);
+
 /* Text the picture draws. space 0 is the screen (x, y in 0..1).
    space 1 is the world (x, y, z in stage space). */
 enum { DOLL_TEXT_SCREEN = 0, DOLL_TEXT_WORLD = 1 };
